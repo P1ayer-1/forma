@@ -42,7 +42,7 @@ forma lint --json script.forma                   # Deterministic Layer A lint + 
 # Multi-part export/render: ALWAYS pass --scene to include ALL named parts!
 # (Omitting --scene exports ONLY the last-modified part.)
 # --out: .glb, .blend, .obj, .3mf, .stl, or .step
-# --render: --view quad|front|back|right|left|top|iso
+# --render: --view quad|front|back|right|left|top|iso; --pass depth|normal|zebra [--stripes N] (native CLI)
 forma eval --strict --critique --scene \
   --out scene.glb \
   --render preview.png \

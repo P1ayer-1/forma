@@ -12,6 +12,8 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+pub mod passes;
+
 thread_local! {
     static RENDER_POOL: RefCell<Framebuffer> = const {
         RefCell::new(Framebuffer {

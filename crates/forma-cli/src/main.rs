@@ -2,19 +2,20 @@
 //!
 //! Usage:
 //!   forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--json] [--scene] [--out FILE] [--render PNG] [--draw SVG] [file|-]
-//!   forma render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
+//!   forma render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] [--pass studio|depth|normal|zebra] [--stripes N] --out preview.png [file|-]
 //!   forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]
 //!   forma inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>
 //!   forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]
 //!   forma version | --version | -V
 
+use forma_core::render::passes::{render_pass_png, ShadingPass, PASS_NAMES};
 use forma_core::{LintOptions, MeshInvariants, Scene, Unit};
 use forma_lang::{
     eval_script, is_invariant_violation_err, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE,
     SPEC_PIPE_GBNF,
 };
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -24,9 +25,9 @@ fn print_help() {
         "forma {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\
          \n\
          USAGE:\n\
-           forma eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n\
+           forma eval [--scene] [--out FILE] [--render PNG] [--view VIEW] [--pass PASS] [--stripes N] [--size 512] [--draw SVG] [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n\
            forma lint [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n\
-           forma render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
+           forma render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] [--pass PASS] [--stripes N] --out preview.png [file|-]\n\
            forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]\n\
            forma inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>\n\
            forma spec [--dialect pipe|compact] [--topic deform|curves|uv|remesh|scene] [--gbnf]\n\
@@ -39,6 +40,10 @@ fn print_help() {
            --out, -o FILE        Export mesh (.glb, .obj, .stl, .3mf, .step, .blend)\n\
            --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n\
            --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n\
+           --pass PASS           Preview pass: studio|depth|normal|zebra (default: studio); depth = greyscale\n\
+                                 distance (white=near), normal = world normals as RGB, zebra = reflection\n\
+                                 stripes (kinks show ripples/facets); prints a legend with near/far\n\
+           --stripes N           Zebra stripe count (default: 12) or depth contour lines (default: 0)\n\
            --size PX             Preview PNG size in pixels (default: 512)\n\
            --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n\
            --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n\
@@ -48,6 +53,7 @@ fn print_help() {
          \n\
          EXAMPLES:\n\
            forma eval --scene --out scene.glb --render preview.png scene.forma\n\
+           forma render --pass zebra --stripes 16 --view iso --out zebra.png part.forma\n\
            forma spec --topic deform     # also: curves, uv, remesh, scene\n\
          \n\
          EXIT CODES:\n\
@@ -252,6 +258,8 @@ fn main() {
     let mut draw_path: Option<PathBuf> = None;
     let mut render_size: usize = 512;
     let mut render_view: String = "quad".into();
+    let mut render_pass: String = "studio".into();
+    let mut render_stripes: Option<u32> = None;
     let mut in_file: Option<String> = None;
 
     let mut i = 1;
@@ -328,6 +336,28 @@ fn main() {
                 render_view = args[i + 1].clone();
                 i += 2;
             }
+            "--pass" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --pass requires value ({PASS_NAMES})");
+                    process::exit(2);
+                }
+                render_pass = args[i + 1].clone();
+                i += 2;
+            }
+            "--stripes" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --stripes requires a positive integer");
+                    process::exit(2);
+                }
+                render_stripes = Some(args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!(
+                        "ERR: invalid --stripes '{}': expected positive integer",
+                        args[i + 1]
+                    );
+                    process::exit(2);
+                }));
+                i += 2;
+            }
             "--strict" => {
                 strict = true;
                 i += 1;
@@ -387,6 +417,11 @@ fn main() {
         eprintln!("ERR: `forma draw` requires `--out blueprint.svg`");
         process::exit(2);
     }
+    let shading_pass = ShadingPass::parse(&render_pass, render_stripes).unwrap_or_else(|e| {
+        eprintln!("ERR: {e}");
+        process::exit(2);
+    });
+    let mut pass_summary: Option<String> = None;
 
     let src = match in_file.as_deref() {
         None | Some("-") => {
@@ -441,7 +476,20 @@ fn main() {
                     fail_output(format!("export failed: {e}"));
                 }
             }
-            if let Some(ref png) = render_path {
+            if let (Some(png), Some(pass)) = (&render_path, shading_pass) {
+                match render_shading_pass(
+                    &scene,
+                    export_scene,
+                    png,
+                    render_size,
+                    &render_view,
+                    pass,
+                ) {
+                    Ok(summary) => pass_summary = Some(summary),
+                    Err(e) => fail_output(format!("render failed: {e}")),
+                }
+            }
+            if let (Some(ref png), None) = (&render_path, shading_pass) {
                 let res = if export_scene {
                     scene.render_preview_scene_view(png, render_size, &render_view)
                 } else {
@@ -470,6 +518,9 @@ fn main() {
             } else {
                 None
             };
+            if let (true, Some(ref s)) = (as_json, &pass_summary) {
+                eprintln!("{s}");
+            }
             if is_lint_cmd {
                 let rep = lint_report.expect("is_lint_cmd forces critique = true");
                 if as_json {
@@ -502,6 +553,9 @@ fn main() {
                 }
             } else {
                 println!("{}", obs.text);
+                if let Some(ref s) = pass_summary {
+                    println!("{s}");
+                }
                 if let Some(rep) = lint_report {
                     if let Some(crit) = rep.critique_text() {
                         println!("{crit}");
@@ -524,4 +578,22 @@ fn main() {
             process::exit(1);
         }
     }
+}
+
+/// Render a non-studio agent-feedback pass (depth / normal / zebra) and return its legend.
+fn render_shading_pass(
+    scene: &Scene,
+    all_parts: bool,
+    png: &Path,
+    size: usize,
+    view: &str,
+    pass: ShadingPass,
+) -> Result<String, String> {
+    let mesh = if all_parts {
+        scene.merged_scene_mesh()
+    } else {
+        scene.merged_mesh(None)
+    }
+    .map_err(|e| e.to_string())?;
+    render_pass_png(&mesh, png, size, view, pass).map(|r| r.summary())
 }
