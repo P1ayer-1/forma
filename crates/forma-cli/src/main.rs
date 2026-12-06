@@ -3,6 +3,7 @@
 //! Usage:
 //!   forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--json] [--scene] [--out FILE] [--render PNG] [--draw SVG] [file|-]
 //!   forma render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
+//!   forma render [--view PRESET] [--dir X,Y,Z] [--target X,Y,Z] [--frame-width W] [--up X,Y,Z] [--size N|WxH] --out detail.png [file|-]   (framed view)
 //!   forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]
 //!   forma inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>
 //!   forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]
@@ -39,15 +40,25 @@ fn print_help() {
            --out, -o FILE        Export mesh (.glb, .obj, .stl, .3mf, .step, .blend)\n\
            --render PNG          Render studio preview PNG (combine with --scene for full assembly)\n\
            --view VIEW           Preview angle: quad|front|back|right|left|top|iso (default: quad)\n\
-           --size PX             Preview PNG size in pixels (default: 512)\n\
+           --size PX             Preview PNG size in pixels (default: 512; WxH allowed for framed views)\n\
            --draw SVG            Emit 3-view orthographic blueprint SVG (combine with --scene for full assembly)\n\
            --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n\
            --strict/--no-strict  Enforce watertight manifold geometry (default: --strict)\n\
            --critique            Run deterministic craftsmanship lint & assembly contact checks\n\
            --json                Emit machine-readable JSON observation to stdout\n\
          \n\
+         FRAMED VIEW (any of these switches --render / `forma render` to one orthographic camera):\n\
+           --dir X,Y,Z|PRESET    View direction, camera -> scene; presets front|back|right|left|top|bottom|iso\n\
+                                 (a named --view is the preset when --dir is absent; default iso)\n\
+           --target X,Y,Z        Model point at the image centre (default: centre of the model)\n\
+           --frame-width W       Image width in model units (default: fit the model around --target)\n\
+           --up X,Y,Z            Screen-up hint (default +Z; +Y when looking straight up or down)\n\
+                                 Same as --view \"frame dir=.. target=.. width=.. up=.. px=WxH\" (MCP view too).\n\
+                                 Prints a `frame:` line with the resolved camera and px/unit scale.\n\
+         \n\
          EXAMPLES:\n\
            forma eval --scene --out scene.glb --render preview.png scene.forma\n\
+           forma render --view top --target 1.4,0.5,0 --frame-width 0.8 --size 640x480 --out hole.png part.forma\n\
            forma spec --topic deform     # also: curves, uv, remesh, scene\n\
          \n\
          EXIT CODES:\n\
@@ -56,6 +67,45 @@ fn print_help() {
            2  Invalid CLI usage or flag\n\
            3  Strict manifold/invariant check failed"
     );
+}
+
+/// Build the framed-view request from `--view "frame ..."` and/or the framing flags
+/// (`--dir/--target/--frame-width/--up`, `--size WxH`). A named `--view` becomes the preset
+/// direction. Returns `None` when no framing was asked for (studio views stay unchanged).
+fn framed_view_request(
+    render_view: &str,
+    view_set: bool,
+    frame_flags: &[String],
+    frame_px: Option<(usize, usize)>,
+) -> Result<Option<forma_core::render::Frame>, String> {
+    let view_is_frame = forma_core::render::is_frame_spec(render_view);
+    if !view_is_frame && frame_flags.is_empty() && frame_px.is_none() {
+        return Ok(None);
+    }
+    let mut spec = if view_is_frame {
+        render_view.to_string()
+    } else {
+        "frame".to_string()
+    };
+    if view_set && !view_is_frame {
+        if forma_core::render::frame_preset_dir(render_view).is_none() {
+            return Err(format!(
+                "--view '{render_view}' cannot be combined with framing flags (use front|back|right|left|top|bottom|iso)"
+            ));
+        }
+        if !frame_flags.iter().any(|f| f.starts_with("dir=")) {
+            spec.push_str(" dir=");
+            spec.push_str(render_view);
+        }
+    }
+    for f in frame_flags {
+        spec.push(' ');
+        spec.push_str(f);
+    }
+    if let Some((w, h)) = frame_px {
+        spec.push_str(&format!(" px={w}x{h}"));
+    }
+    forma_core::render::Frame::parse(&spec).map(Some)
 }
 
 fn main() {
@@ -252,6 +302,9 @@ fn main() {
     let mut draw_path: Option<PathBuf> = None;
     let mut render_size: usize = 512;
     let mut render_view: String = "quad".into();
+    let mut view_set = false;
+    let mut frame_flags: Vec<String> = Vec::new();
+    let mut frame_px: Option<(usize, usize)> = None;
     let mut in_file: Option<String> = None;
 
     let mut i = 1;
@@ -314,10 +367,19 @@ fn main() {
                     eprintln!("ERR: --size requires pixel integer");
                     process::exit(2);
                 }
-                render_size = args[i + 1].parse().unwrap_or_else(|_| {
-                    eprintln!("ERR: invalid --size '{}': expected positive integer", args[i + 1]);
-                    process::exit(2);
-                });
+                if args[i + 1].to_ascii_lowercase().contains('x') {
+                    // WxH: only for framed views (a WxH size switches rendering to a framed view).
+                    let px = forma_core::render::parse_frame_px(&args[i + 1]).unwrap_or_else(|e| {
+                        eprintln!("ERR: invalid --size '{}': {e}", args[i + 1]);
+                        process::exit(2);
+                    });
+                    frame_px = Some(px);
+                } else {
+                    render_size = args[i + 1].parse().unwrap_or_else(|_| {
+                        eprintln!("ERR: invalid --size '{}': expected positive integer", args[i + 1]);
+                        process::exit(2);
+                    });
+                }
                 i += 2;
             }
             "--view" => {
@@ -326,6 +388,25 @@ fn main() {
                     process::exit(2);
                 }
                 render_view = args[i + 1].clone();
+                view_set = true;
+                i += 2;
+            }
+            "--dir" | "--target" | "--frame-width" | "--ortho-scale" | "--up" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: {} requires a value", args[i]);
+                    process::exit(2);
+                }
+                let key = match args[i].as_str() {
+                    "--dir" => "dir",
+                    "--target" => "target",
+                    "--up" => "up",
+                    _ => "width",
+                };
+                if args[i + 1].chars().any(char::is_whitespace) {
+                    eprintln!("ERR: {} value must not contain spaces (use X,Y,Z)", args[i]);
+                    process::exit(2);
+                }
+                frame_flags.push(format!("{key}={}", args[i + 1]));
                 i += 2;
             }
             "--strict" => {
@@ -388,6 +469,14 @@ fn main() {
         process::exit(2);
     }
 
+    // Framed view: `--view "frame ..."`, or any framing flag (a named --view becomes the preset dir).
+    let frame_req = framed_view_request(&render_view, view_set, &frame_flags, frame_px)
+        .unwrap_or_else(|e| {
+            eprintln!("ERR: {e}");
+            process::exit(2);
+        });
+    let mut frame_note: Option<String> = None;
+
     let src = match in_file.as_deref() {
         None | Some("-") => {
             let mut buf = String::new();
@@ -441,7 +530,24 @@ fn main() {
                     fail_output(format!("export failed: {e}"));
                 }
             }
-            if let Some(ref png) = render_path {
+            if let (Some(png), Some(frame)) = (render_path.as_ref(), frame_req.as_ref()) {
+                let mesh = if export_scene {
+                    scene.merged_scene_mesh()
+                } else {
+                    scene.merged_mesh(None)
+                };
+                let res = mesh.map_err(|e| e.to_string()).and_then(|mesh| {
+                    let cam = forma_core::render::resolve_frame(frame, &[&mesh], render_size)?;
+                    let bytes = forma_core::render::render_framed_png_bytes(&mesh, &cam)?;
+                    std::fs::write(png, bytes)
+                        .map_err(|e| format!("create {}: {e}", png.display()))?;
+                    Ok(cam.describe())
+                });
+                match res {
+                    Ok(note) => frame_note = Some(note),
+                    Err(e) => fail_output(format!("render failed: {e}")),
+                }
+            } else if let Some(ref png) = render_path {
                 let res = if export_scene {
                     scene.render_preview_scene_view(png, render_size, &render_view)
                 } else {
@@ -481,6 +587,20 @@ fn main() {
                 } else {
                     println!("{}", rep.full_text());
                 }
+            } else if as_json && frame_note.is_some() {
+                let mut val =
+                    serde_json::to_value(&obs).expect("Observation serialization is infallible");
+                if let Some(obj) = val.as_object_mut() {
+                    if let Some(rep) = lint_report {
+                        obj.insert(
+                            "lint".into(),
+                            serde_json::to_value(&rep)
+                                .expect("LintReport serialization is infallible"),
+                        );
+                    }
+                    obj.insert("frame".into(), serde_json::json!(frame_note));
+                }
+                println!("{}", val);
             } else if as_json {
                 if let Some(rep) = lint_report {
                     let mut val = serde_json::to_value(&obs)
@@ -502,6 +622,9 @@ fn main() {
                 }
             } else {
                 println!("{}", obs.text);
+                if let Some(ref note) = frame_note {
+                    println!("frame: {note}");
+                }
                 if let Some(rep) = lint_report {
                     if let Some(crit) = rep.critique_text() {
                         println!("{crit}");

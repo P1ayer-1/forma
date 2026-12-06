@@ -32,7 +32,11 @@ Forma ships two command-line executables backed by the same `forma-lang` and `fo
 | `--out`, `-o <path>` | None | Yes | Yes | Export mesh (`.glb`, `.obj`, `.stl`, `.3mf`, `.step`, `.blend` via Blender bridge). |
 | `--render <path.png>` | None | Yes | Yes | Render PNG preview alongside `eval`. |
 | `--view <view>` | `quad` | Yes | Yes | Camera view for `--render` / `render`: `quad`, `front`, `back`, `right`, `left`, `top`, `iso`. |
-| `--size <px>` | `512` | Yes | Yes | Output PNG dimension in pixels (`quad` renders 4-view preview at `size`). |
+| `--size <px>` | `512` | Yes | Yes | Output PNG dimension in pixels (`quad` renders 4-view preview at `size`). Native: `WxH` (e.g. `640x480`) selects a framed view of that size. |
+| `--dir <x,y,z\|preset>` | `iso` | Yes | No | Framed view: direction the camera looks along (camera to scene), or `front`/`back`/`right`/`left`/`top`/`bottom`/`iso`. A named `--view` is used as the preset when `--dir` is absent. |
+| `--target <x,y,z>` | model centre | Yes | No | Framed view: model point placed at the image centre. |
+| `--frame-width <w>` (alias `--ortho-scale`) | fit model | Yes | No | Framed view: image width in model units (orthographic). |
+| `--up <x,y,z>` | `+Z` (`+Y` looking straight up/down) | Yes | No | Framed view: screen-up hint. |
 | `--draw <path.svg>` | None | Yes | Yes | Emit 3-view orthographic SVG engineering drawing. |
 | `[file\|-]` | stdin | Yes | Yes | Script file path; reads stdin when omitted or `-`. |
 
@@ -42,6 +46,25 @@ Forma ships two command-line executables backed by the same `forma-lang` and `fo
 
 - Native: `forma render [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--scene] [--view quad|front|back|right|left|top|iso] [--size 512] --out preview.png [file|-]`
 - WASM: `forma-3d render [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--scene] [--view quad|front|back|right|left|top|iso] [--size 512] --out preview.png [file|-]`
+
+### Framed views (any region, any orthographic camera)
+
+A framed view renders one orthographic camera with a chosen direction, target point, frame width and pixel size, so a small detail can fill the image (for example to compare it with a crop of a reference image). Any of `--dir`, `--target`, `--frame-width`, `--up` or a `WxH` `--size` switches `--render` / `render` to a framed view; without them nothing changes. The same camera can be passed as a view string, `--view "frame dir=.. target=.. width=.. up=.. px=WxH"`, which is also accepted by the MCP `eval`/`export` `view` argument (no schema change; the MCP result echoes the camera).
+
+```bash
+# 0.8-unit-wide top-down crop centred on a hole, 640x480 px
+forma render --view top --target 1.4,0.5,0 --frame-width 0.8 --size 640x480 --out hole.png part.forma
+# arbitrary direction, same thing as a view string
+forma render --view "frame dir=-1,1,-0.5 target=0,0,0.35 width=0.6 px=512" --out teeth.png part.forma
+```
+
+The resolved camera is printed as one line (and as `"frame"` in `--json` output), so the scale is known when comparing against a reference:
+
+```text
+frame: dir=[0.0000,0.0000,-1.0000] up=[0.0000,1.0000,0.0000] target=[1.4000,0.5000,0.0000] width=0.8000 height=0.6000 px=640x480 scale=800.00px/unit
+```
+
+Screen right is `dir x up`, so views are right-handed (`front` shows +X to the right and +Z up). Unset values are derived from the model: `target` is the centre of its projected bounds and `width` fits the whole model around `target`. Pixel sides are clamped to `16..=2048`. Framed views have no corner label and use the same studio shading as the named views. The `WxH` size and the `--dir`/`--target`/`--frame-width`/`--up` flags are native-only; the `frame ...` view string goes through the shared `forma-core` renderer.
 
 ### `draw`
 

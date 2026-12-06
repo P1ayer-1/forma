@@ -423,6 +423,20 @@ impl Framebuffer {
         color: [u8; 3],
         vp: (i32, i32, i32, i32),
     ) {
+        // Framed (zoomed) views can project long edges far outside the viewport; clip them so
+        // they are still drawn instead of tripping the step cap below. Segments that already lie
+        // inside the viewport (every auto-framed studio view) are left untouched.
+        let inside = |p: [f32; 3]| {
+            p[0] >= vp.0 as f32 && p[0] < vp.2 as f32 && p[1] >= vp.1 as f32 && p[1] < vp.3 as f32
+        };
+        let (p0, p1) = if inside(p0) && inside(p1) {
+            (p0, p1)
+        } else {
+            match clip_segment_to_viewport(p0, p1, vp) {
+                Some(seg) => seg,
+                None => return,
+            }
+        };
         let dx = p1[0] - p0[0];
         let dy = p1[1] - p0[1];
         let steps = dx.abs().max(dy.abs()).ceil() as i32;
@@ -520,7 +534,60 @@ fn project_view_bounds(verts: &[Vec3], cam: &OrthoCam) -> (f64, f64, f64, f64, f
     (u_min, u_max, v_min, v_max, d_min, d_max)
 }
 
-type ViewSpec<'a> = (&'a str, OrthoCam, (i32, i32, i32, i32));
+/// Liang-Barsky clip of a projected segment (x, y, depth) to the half-open pixel viewport.
+fn clip_segment_to_viewport(
+    p0: [f32; 3],
+    p1: [f32; 3],
+    vp: (i32, i32, i32, i32),
+) -> Option<([f32; 3], [f32; 3])> {
+    let (xmin, xmax) = (vp.0 as f32, vp.2 as f32 - 0.51);
+    let (ymin, ymax) = (vp.1 as f32, vp.3 as f32 - 0.51);
+    let d = [p1[0] - p0[0], p1[1] - p0[1]];
+    let (mut t0, mut t1) = (0.0f32, 1.0f32);
+    for (p, q) in [
+        (-d[0], p0[0] - xmin),
+        (d[0], xmax - p0[0]),
+        (-d[1], p0[1] - ymin),
+        (d[1], ymax - p0[1]),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                t0 = t0.max(r);
+            } else {
+                t1 = t1.min(r);
+            }
+        }
+    }
+    if t0 > t1 || !t0.is_finite() || !t1.is_finite() {
+        return None;
+    }
+    let lerp = |t: f32| {
+        [
+            p0[0] + (p1[0] - p0[0]) * t,
+            p0[1] + (p1[1] - p0[1]) * t,
+            p0[2] + (p1[2] - p0[2]) * t,
+        ]
+    };
+    Some((lerp(t0), lerp(t1)))
+}
+
+/// Fixed orthographic framing for one view (framed views): screen centre in camera
+/// (right, up) coordinates, pixels per model unit, and the depth range for the z-buffer.
+#[derive(Clone, Copy, Debug)]
+struct Framing {
+    u_mid: f64,
+    v_mid: f64,
+    scale: f64,
+    d_min: f64,
+    d_span: f64,
+}
+
+type ViewSpec<'a> = (&'a str, OrthoCam, (i32, i32, i32, i32), Option<Framing>);
 
 fn render_views_to_png(
     mesh: &PolyMesh,
@@ -528,11 +595,23 @@ fn render_views_to_png(
     views: &[ViewSpec<'_>],
     draw_crosshairs: bool,
 ) -> Result<Vec<u8>, String> {
+    let size = size.clamp(128, 2048);
+    render_views(mesh, size, size, views, draw_crosshairs, |fb| {
+        encode_png_rgb(fb.w as u32, fb.h as u32, &fb.rgb)
+    })
+}
+
+fn render_views(
+    mesh: &PolyMesh,
+    width: usize,
+    height: usize,
+    views: &[ViewSpec<'_>],
+    draw_crosshairs: bool,
+    finish: fn(&Framebuffer) -> Vec<u8>,
+) -> Result<Vec<u8>, String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot render empty mesh".into());
     }
-    let size = size.clamp(128, 2048);
-    let half = size / 2;
 
     // Pre-extract indexed triangles with face + corner normals & base colors (avoids re-projecting shared verts per face)
     struct RenderTri {
@@ -662,22 +741,41 @@ fn render_views_to_png(
 
     RENDER_POOL.with(|pool| {
         let mut fb = pool.borrow_mut();
-        fb.reset(size, size);
+        fb.reset(width, height);
 
-        for (label, cam, vp) in views {
+        for (label, cam, vp, fixed) in views {
             let vpw = (vp.2 - vp.0) as f64;
             let vph = (vp.3 - vp.1) as f64;
-            let (u_min, u_max, v_min, v_max, d_min, d_max) = project_view_bounds(&mesh.verts, cam);
-            let u_mid = 0.5 * (u_min + u_max);
-            let v_mid = 0.5 * (v_min + v_max);
-            let u_span = (u_max - u_min).max(1e-4);
-            let v_span = (v_max - v_min).max(1e-4);
-            let d_span = (d_max - d_min).max(1e-4);
-            let inv_d_span = 1.0 / d_span;
-            let label_pad = 22.0f64.min(vph * 0.12);
-            let scale = (0.86 * vpw / u_span).min(0.86 * (vph - label_pad) / v_span);
-            let cx = vp.0 as f64 + 0.5 * vpw;
-            let cy = vp.1 as f64 + 0.5 * label_pad + 0.5 * vph;
+            let (u_min, u_max, v_min, v_max, bd_min, bd_max) =
+                project_view_bounds(&mesh.verts, cam);
+            let (u_mid, v_mid, d_min, inv_d_span, scale, cx, cy, half_u, half_v);
+            if let Some(fr) = fixed {
+                // Framed view: caller-chosen centre and scale, shared depth range, no label pad.
+                u_mid = fr.u_mid;
+                v_mid = fr.v_mid;
+                d_min = fr.d_min;
+                inv_d_span = 1.0 / fr.d_span.max(1e-4);
+                scale = fr.scale;
+                cx = vp.0 as f64 + 0.5 * vpw;
+                cy = vp.1 as f64 + 0.5 * vph;
+                half_u = 0.5 * vpw;
+                half_v = 0.5 * vph;
+            } else {
+                u_mid = 0.5 * (u_min + u_max);
+                v_mid = 0.5 * (v_min + v_max);
+                let u_span = (u_max - u_min).max(1e-4);
+                let v_span = (v_max - v_min).max(1e-4);
+                d_min = bd_min;
+                let d_span = (bd_max - bd_min).max(1e-4);
+                inv_d_span = 1.0 / d_span;
+                let label_pad = 22.0f64.min(vph * 0.12);
+                scale = (0.86 * vpw / u_span).min(0.86 * (vph - label_pad) / v_span);
+                cx = vp.0 as f64 + 0.5 * vpw;
+                cy = vp.1 as f64 + 0.5 * label_pad + 0.5 * vph;
+                // Tight screen bounds derived directly from projected extents (zero per-triangle overhead!)
+                half_u = 0.5 * (u_max - u_min) * scale;
+                half_v = 0.5 * (v_max - v_min) * scale;
+            }
 
             for (dst, &p) in proj_verts.iter_mut().zip(&mesh.verts) {
                 let sx = cx + (p.dot(cam.right) - u_mid) * scale;
@@ -690,9 +788,6 @@ fn render_views_to_png(
             let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
             let fill_dir = (-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized();
 
-            // Tight screen bounds derived directly from projected extents (zero per-triangle overhead!)
-            let half_u = 0.5 * (u_max - u_min) * scale;
-            let half_v = 0.5 * (v_max - v_min) * scale;
             let ssao_vp = (
                 ((cx - half_u).floor() as i32 - 2).max(vp.0),
                 ((cy - half_v).floor() as i32 - 2).max(vp.1),
@@ -799,15 +894,15 @@ fn render_views_to_png(
         }
 
         if draw_crosshairs {
-            for x in 0..size as i32 {
-                fb.set_px(x, half as i32, 196, 204, 218);
+            for x in 0..width as i32 {
+                fb.set_px(x, (height / 2) as i32, 196, 204, 218);
             }
-            for y in 0..size as i32 {
-                fb.set_px(half as i32, y, 196, 204, 218);
+            for y in 0..height as i32 {
+                fb.set_px((width / 2) as i32, y, 196, 204, 218);
             }
         }
 
-        Ok(encode_png_rgb(size as u32, size as u32, &fb.rgb))
+        Ok(finish(&fb))
     })
 }
 
@@ -827,60 +922,47 @@ pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, St
     let size = size.clamp(128, 2048);
     let half = size / 2;
     let views: [ViewSpec<'_>; 4] = [
-        ("F", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), (0, 0, half as i32, half as i32)),
-        ("R", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), (half as i32, 0, size as i32, half as i32)),
-        ("T", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), (0, half as i32, half as i32, size as i32)),
+        ("F", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), (0, 0, half as i32, half as i32), None),
+        ("R", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), (half as i32, 0, size as i32, half as i32), None),
+        ("T", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), (0, half as i32, half as i32, size as i32), None),
         (
             "ISO",
             OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z),
             (half as i32, half as i32, size as i32, size as i32),
+            None,
         ),
     ];
     render_views_to_png(mesh, size, &views, true)
 }
 
 /// Render a named view (`quad`, `front`, `back`, `right`, `left`, `top`, `iso`) directly to PNG bytes.
+///
+/// A view string starting with `frame` selects a framed view instead (see [`Frame::parse`]),
+/// e.g. `"frame dir=front target=1.4,0.5,0 width=0.8"`; its pixel size defaults to `size`.
 pub fn render_view_png_bytes(mesh: &PolyMesh, size: usize, view: &str) -> Result<Vec<u8>, String> {
     let size = size.clamp(128, 2048);
+    if is_frame_spec(view) {
+        let frame = Frame::parse(view)?;
+        let cam = resolve_frame(&frame, &[mesh], size)?;
+        return render_framed_png_bytes(mesh, &cam);
+    }
     let vp = (0, 0, size as i32, size as i32);
+    let single = |label: &'static str, dir: Vec3, up: Vec3| {
+        render_views_to_png(
+            mesh,
+            size,
+            &[(label, OrthoCam::from_dir(dir, up), vp, None)],
+            false,
+        )
+    };
     match view.to_ascii_lowercase().as_str() {
         "quad" | "all" => render_quad_png_bytes(mesh, size),
-        "front" | "f" => render_views_to_png(
-            mesh,
-            size,
-            &[("FRONT", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), vp)],
-            false,
-        ),
-        "back" | "b" => render_views_to_png(
-            mesh,
-            size,
-            &[("BACK", OrthoCam::from_dir(Vec3::new(0.0, -1.0, 0.0), Vec3::Z), vp)],
-            false,
-        ),
-        "right" | "r" => render_views_to_png(
-            mesh,
-            size,
-            &[("RIGHT", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), vp)],
-            false,
-        ),
-        "left" | "l" => render_views_to_png(
-            mesh,
-            size,
-            &[("LEFT", OrthoCam::from_dir(Vec3::new(1.0, 0.0, 0.0), Vec3::Z), vp)],
-            false,
-        ),
-        "top" | "t" => render_views_to_png(
-            mesh,
-            size,
-            &[("TOP", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), vp)],
-            false,
-        ),
-        "iso" | "hero" => render_views_to_png(
-            mesh,
-            size,
-            &[("ISO", OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z), vp)],
-            false,
-        ),
+        "front" | "f" => single("FRONT", Vec3::new(0.0, 1.0, 0.0), Vec3::Z),
+        "back" | "b" => single("BACK", Vec3::new(0.0, -1.0, 0.0), Vec3::Z),
+        "right" | "r" => single("RIGHT", Vec3::new(-1.0, 0.0, 0.0), Vec3::Z),
+        "left" | "l" => single("LEFT", Vec3::new(1.0, 0.0, 0.0), Vec3::Z),
+        "top" | "t" => single("TOP", Vec3::new(0.0, 0.0, -1.0), Vec3::Y),
+        "iso" | "hero" => single("ISO", Vec3::new(-1.0, 1.0, -0.78), Vec3::Z),
         other => Err(format!(
             "unknown render view '{other}' (expected quad|front|back|right|left|top|iso)"
         )),
@@ -894,6 +976,448 @@ pub fn render_view_png(mesh: &PolyMesh, path: &Path, size: usize, view: &str) ->
     let mut w = BufWriter::new(f);
     w.write_all(&bytes).map_err(|e| e.to_string())?;
     w.flush().map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Framed views: an orthographic camera with a caller-chosen direction, target and frame width,
+// so a small detail can fill the image (e.g. to compare it with a reference crop).
+// ---------------------------------------------------------------------------------------------
+
+/// Default framed-view direction: the studio `iso` direction.
+const FRAME_DEFAULT_DIR: Vec3 = Vec3 {
+    x: -1.0,
+    y: 1.0,
+    z: -0.78,
+};
+
+/// Smallest / largest framed-view side in pixels.
+const FRAME_MIN_PX: usize = 16;
+const FRAME_MAX_PX: usize = 2048;
+
+/// Request for a framed orthographic view. Unset fields are derived from the geometry:
+/// `up` defaults to +Z (+Y when looking straight up or down), `target` to the centre of the
+/// projected bounds, `width` to a fit of the whole model around `target`, and `px` to the
+/// caller's default square size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Frame {
+    /// View direction, from the camera toward the scene (need not be normalised).
+    pub dir: Vec3,
+    /// Approximate screen-up direction.
+    pub up: Option<Vec3>,
+    /// Model-space point placed at the image centre.
+    pub target: Option<Vec3>,
+    /// Horizontal extent of the image in model units (orthographic frame width).
+    pub width: Option<f64>,
+    /// Output size in pixels `(width, height)`, each clamped to `16..=2048`.
+    pub px: Option<(usize, usize)>,
+}
+
+impl Default for Frame {
+    fn default() -> Self {
+        Self {
+            dir: FRAME_DEFAULT_DIR,
+            up: None,
+            target: None,
+            width: None,
+            px: None,
+        }
+    }
+}
+
+/// True if a view string selects a framed view (`"frame ..."`).
+pub fn is_frame_spec(view: &str) -> bool {
+    let t = view.trim_start();
+    match t.get(..5) {
+        Some(head) if head.eq_ignore_ascii_case("frame") => {
+            t.len() == 5 || t.as_bytes()[5].is_ascii_whitespace()
+        }
+        _ => false,
+    }
+}
+
+/// View direction for a named preset (`front|back|right|left|top|bottom|iso`).
+pub fn frame_preset_dir(name: &str) -> Option<Vec3> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "front" | "f" => Vec3::new(0.0, 1.0, 0.0),
+        "back" | "b" => Vec3::new(0.0, -1.0, 0.0),
+        "right" | "r" => Vec3::new(-1.0, 0.0, 0.0),
+        "left" | "l" => Vec3::new(1.0, 0.0, 0.0),
+        "top" | "t" => Vec3::new(0.0, 0.0, -1.0),
+        "bottom" => Vec3::new(0.0, 0.0, 1.0),
+        "iso" | "hero" => FRAME_DEFAULT_DIR,
+        _ => return None,
+    })
+}
+
+/// Parse `x,y,z` (optionally wrapped in `()` or `[]`) into a finite vector.
+pub fn parse_frame_vec3(s: &str) -> Result<Vec3, String> {
+    let t = s
+        .trim()
+        .trim_start_matches(['(', '['])
+        .trim_end_matches([')', ']']);
+    let parts: Vec<&str> = t.split(',').map(str::trim).collect();
+    if parts.len() != 3 {
+        return Err(format!("expected x,y,z but got '{s}'"));
+    }
+    let mut v = [0.0f64; 3];
+    for (dst, p) in v.iter_mut().zip(&parts) {
+        let x: f64 = p
+            .parse()
+            .map_err(|_| format!("invalid number '{p}' in '{s}'"))?;
+        if !x.is_finite() {
+            return Err(format!("non-finite number '{p}' in '{s}'"));
+        }
+        *dst = x;
+    }
+    Ok(Vec3::new(v[0], v[1], v[2]))
+}
+
+/// Parse a pixel size: `N` (square) or `WxH`.
+pub fn parse_frame_px(s: &str) -> Result<(usize, usize), String> {
+    let lower = s.trim().to_ascii_lowercase();
+    let parse = |p: &str| -> Result<usize, String> {
+        p.trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| format!("invalid pixel size '{s}' (expected N or WxH)"))
+    };
+    match lower.split_once('x') {
+        Some((w, h)) => Ok((parse(w)?, parse(h)?)),
+        None => {
+            let n = parse(&lower)?;
+            Ok((n, n))
+        }
+    }
+}
+
+impl Frame {
+    /// Parse a framed-view string: `frame [dir=NAME|x,y,z] [target=x,y,z] [width=W] [up=x,y,z] [px=N|WxH]`.
+    ///
+    /// `dir` is the direction the camera looks along (camera -> scene) or one of the presets
+    /// `front|back|right|left|top|bottom|iso` (default `iso`). Aliases: `at=` for `target=`,
+    /// `w=` for `width=`, `size=` for `px=`.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let mut toks = spec.split_whitespace();
+        match toks.next() {
+            Some(t) if t.eq_ignore_ascii_case("frame") => {}
+            _ => return Err(format!("framed view must start with 'frame', got '{spec}'")),
+        }
+        let mut f = Frame::default();
+        for tok in toks {
+            let (k, v) = tok
+                .split_once('=')
+                .ok_or_else(|| format!("framed view: expected key=value, got '{tok}'"))?;
+            let err = |e: String| format!("framed view {k}=: {e}");
+            match k.to_ascii_lowercase().as_str() {
+                "dir" => {
+                    f.dir = match frame_preset_dir(v) {
+                        Some(d) => d,
+                        None => parse_frame_vec3(v).map_err(err)?,
+                    }
+                }
+                "up" => f.up = Some(parse_frame_vec3(v).map_err(err)?),
+                "target" | "at" => f.target = Some(parse_frame_vec3(v).map_err(err)?),
+                "width" | "w" => {
+                    let w: f64 = v
+                        .parse()
+                        .map_err(|_| err(format!("invalid number '{v}'")))?;
+                    f.width = Some(w);
+                }
+                "px" | "size" => f.px = Some(parse_frame_px(v).map_err(err)?),
+                other => {
+                    return Err(format!(
+                        "framed view: unknown key '{other}' (expected dir|target|width|up|px)"
+                    ))
+                }
+            }
+        }
+        if f.dir.len_sq() < 1e-18 {
+            return Err("framed view: dir must be a non-zero vector".into());
+        }
+        if let Some(w) = f.width {
+            if !(w.is_finite() && w > 0.0) {
+                return Err(format!(
+                    "framed view: width must be a positive number, got {w}"
+                ));
+            }
+        }
+        if f.up.is_some_and(|u| u.len_sq() < 1e-18) {
+            return Err("framed view: up must be a non-zero vector".into());
+        }
+        Ok(f)
+    }
+}
+
+/// A resolved framed-view camera: orthonormal basis, image centre, scale and depth range.
+/// The same camera can render several meshes with identical framing (e.g. before/after diffs).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameCamera {
+    /// Screen-right direction (unit).
+    pub right: Vec3,
+    /// Screen-up direction (unit).
+    pub up: Vec3,
+    /// View direction, camera -> scene (unit).
+    pub fwd: Vec3,
+    /// Model-space point at the image centre.
+    pub target: Vec3,
+    /// Pixels per model unit.
+    pub px_per_unit: f64,
+    /// Image width in pixels.
+    pub width: usize,
+    /// Image height in pixels.
+    pub height: usize,
+    /// Nearest depth (along `fwd`) of the framed geometry.
+    pub d_min: f64,
+    /// Depth range of the framed geometry (`> 0`).
+    pub d_span: f64,
+}
+
+impl FrameCamera {
+    fn ortho(&self) -> OrthoCam {
+        OrthoCam {
+            right: self.right,
+            up: self.up,
+            fwd: self.fwd,
+        }
+    }
+
+    fn framing(&self) -> Framing {
+        Framing {
+            u_mid: self.target.dot(self.right),
+            v_mid: self.target.dot(self.up),
+            scale: self.px_per_unit,
+            d_min: self.d_min,
+            d_span: self.d_span,
+        }
+    }
+
+    /// Horizontal extent of the image in model units.
+    pub fn frame_width(&self) -> f64 {
+        self.width as f64 / self.px_per_unit
+    }
+
+    /// Vertical extent of the image in model units.
+    pub fn frame_height(&self) -> f64 {
+        self.height as f64 / self.px_per_unit
+    }
+
+    /// Model-space point seen at pixel coordinates `(x, y)` (use `px + 0.5` for pixel centres)
+    /// at `depth` model units along the view direction.
+    pub fn pixel_to_world(&self, x: f64, y: f64, depth: f64) -> Vec3 {
+        let u = self.target.dot(self.right) + (x - 0.5 * self.width as f64) / self.px_per_unit;
+        let v = self.target.dot(self.up) - (y - 0.5 * self.height as f64) / self.px_per_unit;
+        self.right * u + self.up * v + self.fwd * depth
+    }
+
+    /// Pixel coordinates `(x, y)` of a model-space point.
+    pub fn world_to_pixel(&self, p: Vec3) -> (f64, f64) {
+        let d = p - self.target;
+        (
+            0.5 * self.width as f64 + d.dot(self.right) * self.px_per_unit,
+            0.5 * self.height as f64 - d.dot(self.up) * self.px_per_unit,
+        )
+    }
+
+    /// One-line description (`dir=[..] up=[..] target=[..] width=.. height=.. px=WxH scale=..px/unit`),
+    /// e.g. for echoing the resolved camera back to an agent.
+    pub fn describe(&self) -> String {
+        let v = |p: Vec3| format!("[{:.4},{:.4},{:.4}]", p.x, p.y, p.z);
+        format!(
+            "dir={} up={} target={} width={:.4} height={:.4} px={}x{} scale={:.2}px/unit",
+            v(self.fwd),
+            v(self.up),
+            v(self.target),
+            self.frame_width(),
+            self.frame_height(),
+            self.width,
+            self.height,
+            self.px_per_unit
+        )
+    }
+}
+
+/// Resolve a [`Frame`] against the union of `meshes` (empty meshes are ignored), using
+/// `default_size` for a square image when `frame.px` is unset.
+pub fn resolve_frame(
+    frame: &Frame,
+    meshes: &[&PolyMesh],
+    default_size: usize,
+) -> Result<FrameCamera, String> {
+    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    let dir = frame.dir;
+    if !finite(dir) || dir.len_sq() < 1e-18 {
+        return Err("framed view: dir must be a finite, non-zero vector".into());
+    }
+    let dn = dir.normalized();
+    let up = match frame.up {
+        Some(u) => {
+            if !finite(u) || u.len_sq() < 1e-18 {
+                return Err("framed view: up must be a finite, non-zero vector".into());
+            }
+            u
+        }
+        None if dn.z.abs() > 0.99 => Vec3::Y,
+        None => Vec3::Z,
+    };
+    if dn.cross(up.normalized()).len_sq() < 1e-8 {
+        return Err("framed view: up must not be parallel to dir".into());
+    }
+    let cam = OrthoCam::from_dir(dir, up);
+
+    let mut b = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    let mut any = false;
+    for m in meshes {
+        if m.faces.is_empty() || m.verts.is_empty() {
+            continue;
+        }
+        any = true;
+        let mb = project_view_bounds(&m.verts, &cam);
+        b = (
+            b.0.min(mb.0),
+            b.1.max(mb.1),
+            b.2.min(mb.2),
+            b.3.max(mb.3),
+            b.4.min(mb.4),
+            b.5.max(mb.5),
+        );
+    }
+    if !any {
+        return Err("cannot render empty mesh".into());
+    }
+    let (u_min, u_max, v_min, v_max, d_min, d_max) = b;
+
+    let (w, h) = frame.px.unwrap_or((default_size, default_size));
+    let (w, h) = (
+        w.clamp(FRAME_MIN_PX, FRAME_MAX_PX),
+        h.clamp(FRAME_MIN_PX, FRAME_MAX_PX),
+    );
+    let (tu, tv, td) = match frame.target {
+        Some(t) => {
+            if !finite(t) {
+                return Err("framed view: target must be finite".into());
+            }
+            (t.dot(cam.right), t.dot(cam.up), t.dot(cam.fwd))
+        }
+        None => (
+            0.5 * (u_min + u_max),
+            0.5 * (v_min + v_max),
+            0.5 * (d_min + d_max),
+        ),
+    };
+    let scale = match frame.width {
+        Some(fw) => {
+            if !(fw.is_finite() && fw > 0.0) {
+                return Err(format!(
+                    "framed view: width must be a positive number, got {fw}"
+                ));
+            }
+            w as f64 / fw
+        }
+        None => {
+            let hu = (u_max - tu).max(tu - u_min).max(5e-5);
+            let hv = (v_max - tv).max(tv - v_min).max(5e-5);
+            (0.86 * w as f64 / (2.0 * hu)).min(0.86 * h as f64 / (2.0 * hv))
+        }
+    };
+    Ok(FrameCamera {
+        right: cam.right,
+        up: cam.up,
+        fwd: cam.fwd,
+        target: cam.right * tu + cam.up * tv + cam.fwd * td,
+        px_per_unit: scale,
+        width: w,
+        height: h,
+        d_min,
+        d_span: (d_max - d_min).max(1e-4),
+    })
+}
+
+/// Render `mesh` through a framed camera with the studio shading, returning raw RGB8 pixels
+/// (`cam.width * cam.height * 3` bytes, row-major, top row first).
+pub fn render_framed_rgb(mesh: &PolyMesh, cam: &FrameCamera) -> Result<Vec<u8>, String> {
+    let vp = (0, 0, cam.width as i32, cam.height as i32);
+    let view: ViewSpec<'_> = ("", cam.ortho(), vp, Some(cam.framing()));
+    render_views(mesh, cam.width, cam.height, &[view], false, |fb| {
+        fb.rgb.clone()
+    })
+}
+
+/// Render `mesh` through a framed camera with the studio shading, as PNG bytes.
+pub fn render_framed_png_bytes(mesh: &PolyMesh, cam: &FrameCamera) -> Result<Vec<u8>, String> {
+    let vp = (0, 0, cam.width as i32, cam.height as i32);
+    let view: ViewSpec<'_> = ("", cam.ortho(), vp, Some(cam.framing()));
+    render_views(mesh, cam.width, cam.height, &[view], false, |fb| {
+        encode_png_rgb(fb.w as u32, fb.h as u32, &fb.rgb)
+    })
+}
+
+/// Depth pass through a framed camera: per pixel, the distance along `cam.fwd` (model units,
+/// same origin as `cam.d_min`) of the nearest surface, or `f32::INFINITY` where nothing is hit.
+/// All faces are rasterised (no back-face culling, translucent faces count as solid).
+/// An empty mesh yields an all-`INFINITY` buffer.
+pub fn render_framed_depth(mesh: &PolyMesh, cam: &FrameCamera) -> Vec<f32> {
+    let (w, h) = (cam.width, cam.height);
+    if mesh.faces.is_empty() || mesh.verts.is_empty() {
+        return vec![f32::INFINITY; w * h];
+    }
+    let fr = cam.framing();
+    let inv_d_span = 1.0 / fr.d_span;
+    let (cx, cy) = (0.5 * w as f64, 0.5 * h as f64);
+    let proj: Vec<[f32; 3]> = mesh
+        .verts
+        .iter()
+        .map(|&p| {
+            [
+                (cx + (p.dot(cam.right) - fr.u_mid) * fr.scale) as f32,
+                (cy - (p.dot(cam.up) - fr.v_mid) * fr.scale) as f32,
+                ((p.dot(cam.fwd) - fr.d_min) * inv_d_span) as f32,
+            ]
+        })
+        .collect();
+    let mut fb = Framebuffer {
+        w,
+        h,
+        rgb: vec![0; w * h * 3],
+        zbuf: vec![2.0; w * h],
+    };
+    let vp = (0, 0, w as i32, h as i32);
+    for fi in 0..mesh.faces.len() {
+        for [a, b, c] in mesh.triangulate_face(fi) {
+            fb.raster_tri(proj[a], proj[b], proj[c], [0, 0, 0], vp);
+        }
+    }
+    fb.zbuf
+        .iter()
+        .map(|&z| {
+            if z > 1.5 {
+                f32::INFINITY
+            } else {
+                (fr.d_min + z as f64 * fr.d_span) as f32
+            }
+        })
+        .collect()
+}
+
+/// Encode raw RGB8 pixels (`width * height * 3` bytes) as a PNG with the built-in encoder.
+pub fn encode_png(width: usize, height: usize, rgb: &[u8]) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || rgb.len() != width * height * 3 {
+        return Err(format!(
+            "encode_png: expected {}x{}x3 = {} bytes, got {}",
+            width,
+            height,
+            width * height * 3,
+            rgb.len()
+        ));
+    }
+    Ok(encode_png_rgb(width as u32, height as u32, rgb))
 }
 
 /// Fast branchless screen-space ambient occlusion (cavity darkening) + outer/step depth silhouette pass.
