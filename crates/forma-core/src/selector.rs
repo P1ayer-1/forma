@@ -46,6 +46,9 @@ pub enum EdgeSelector {
     Boundary,
     OnFaces(FaceSelector),
     Between(FaceSelector, FaceSelector),
+    /// Edge midpoint coordinate above / below a value (`x>0.5`, `z<0`).
+    CoordGt { axis: char, val: f64 },
+    CoordLt { axis: char, val: f64 },
     And(Box<EdgeSelector>, Box<EdgeSelector>),
     Or(Box<EdgeSelector>, Box<EdgeSelector>),
     Not(Box<EdgeSelector>),
@@ -54,6 +57,9 @@ pub enum EdgeSelector {
 impl FaceSelector {
     pub fn parse_simple(s: &str) -> Result<Self, String> {
         let s = s.trim();
+        if s.contains('&') {
+            return parse_conjunction(s, Self::parse_simple, |a, b| Self::And(Box::new(a), Box::new(b)));
+        }
         match s.to_lowercase().as_str() {
             "all" | "*" => Ok(Self::All),
             "top" | "+z" => Ok(Self::Top),
@@ -149,6 +155,9 @@ impl FaceSelector {
 impl EdgeSelector {
     pub fn parse_simple(s: &str) -> Result<Self, String> {
         let s = s.trim();
+        if s.contains('&') {
+            return parse_conjunction(s, Self::parse_simple, |a, b| Self::And(Box::new(a), Box::new(b)));
+        }
         match s.to_lowercase().as_str() {
             "all" | "*" => Ok(Self::All),
             "vertical" | "vert" => Ok(Self::Vertical),
@@ -163,8 +172,11 @@ impl EdgeSelector {
                     rest.parse::<f64>().map(|min_deg| Self::Sharp { min_deg }).map_err(|e| e.to_string())
                 } else if let Some(rest) = s.strip_prefix("dihedral>") {
                     rest.parse::<f64>().map(|min_deg| Self::Sharp { min_deg }).map_err(|e| e.to_string())
+                } else if let Some((axis, gt, rest)) = split_coord_term(s) {
+                    let val = rest.trim().parse::<f64>().map_err(|e| e.to_string())?;
+                    Ok(if gt { Self::CoordGt { axis, val } } else { Self::CoordLt { axis, val } })
                 } else {
-                    Err(format!("unknown edge selector '{s}' (valid: all, vertical, horizontal, top_rim, bottom_rim, outer_rim, sharp, sharp:<deg>, boundary)"))
+                    Err(format!("unknown edge selector '{s}' (valid: all, vertical, horizontal, top_rim, bottom_rim, outer_rim, sharp, sharp:<deg>, boundary, x>|x<|y>|y<|z>|z< <val>, a&b)"))
                 }
             }
         }
@@ -246,6 +258,8 @@ impl EdgeSelector {
                 }
             }
             Self::Boundary => faces.len() == 1,
+            Self::CoordGt { axis, val } => coord_of((pu + pv) * 0.5, *axis) > *val,
+            Self::CoordLt { axis, val } => coord_of((pu + pv) * 0.5, *axis) < *val,
             Self::OnFaces(fs) => {
                 faces.iter().any(|&fi| fs.matches(mesh, fi, bmin, bmax, 1e-4))
             }
@@ -263,5 +277,48 @@ impl EdgeSelector {
             }
             Self::Not(a) => !a.matches(mesh, u, v, faces, bmin, bmax, eps),
         }
+    }
+}
+
+/// Parse `a&b&c` into a left-folded conjunction of simple selectors (`top&z>0.5`).
+fn parse_conjunction<T>(
+    s: &str,
+    parse: fn(&str) -> Result<T, String>,
+    and: fn(T, T) -> T,
+) -> Result<T, String> {
+    let mut acc: Option<T> = None;
+    for term in s.split('&') {
+        let term = term.trim();
+        if term.is_empty() {
+            return Err(format!("empty term in selector '{s}' (write a&b, e.g. top&z>0.5)"));
+        }
+        let sel = parse(term)?;
+        acc = Some(match acc {
+            None => sel,
+            Some(prev) => and(prev, sel),
+        });
+    }
+    acc.ok_or_else(|| format!("empty selector '{s}'"))
+}
+
+/// Split `x>1.5` / `z<0` into `(axis, is_greater, value_text)`.
+fn split_coord_term(s: &str) -> Option<(char, bool, &str)> {
+    let axis = s.chars().next()?.to_ascii_lowercase();
+    if !matches!(axis, 'x' | 'y' | 'z') {
+        return None;
+    }
+    let rest = &s[1..];
+    if let Some(v) = rest.strip_prefix('>') {
+        Some((axis, true, v))
+    } else {
+        rest.strip_prefix('<').map(|v| (axis, false, v))
+    }
+}
+
+fn coord_of(p: Vec3, axis: char) -> f64 {
+    match axis {
+        'x' => p.x,
+        'y' => p.y,
+        _ => p.z,
     }
 }
