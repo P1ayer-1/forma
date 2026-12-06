@@ -5,6 +5,8 @@
 //!   forma render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] [--pass studio|depth|normal|zebra] [--stripes N] --out preview.png [file|-]
 //!   forma render [--view PRESET] [--dir X,Y,Z] [--target X,Y,Z] [--frame-width W] [--up X,Y,Z] [--size N|WxH] [--pass PASS] --out detail.png [file|-]   (framed view)
 //!   forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]
+//!   forma section --plane z=0.25 [--scene|--part NAME] [--out cut.png] [--cutaway cut3d.png] [file|-]   (feature `views`)
+//!   forma labels [--scene|--part NAME] [--view iso] [--out labels.png] [file|-]                        (feature `views`)
 //!   forma inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>
 //!   forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]
 //!   forma version | --version | -V
@@ -21,6 +23,9 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process;
 
+#[cfg(feature = "views")]
+mod views;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn print_help() {
@@ -32,6 +37,8 @@ fn print_help() {
            forma lint [--unit UNIT] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--raw-box] [--json] [--dialect pipe|compact] [file|-]\n\
            forma render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] [--pass PASS] [--stripes N] --out preview.png [file|-]\n\
            forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]\n\
+           forma section --plane PLANE [--scene|--part NAME] [--size 768] [--out cut.png] [--cutaway cut3d.png] [--view auto] [--json] [file|-]  (build with --features views)\n\
+           forma labels [--scene|--part NAME] [--view VIEW] [--size 768] [--max-faces 40] [--max-edges 16] [--no-edges] [--out labels.png] [--json] [file|-]  (build with --features views)\n\
            forma inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>\n\
            forma spec [--dialect pipe|compact] [--topic deform|curves|uv|remesh|scene] [--gbnf]\n\
            forma version | --version | -V\n\
@@ -53,6 +60,9 @@ fn print_help() {
            --unit, -u UNIT       Model unit: m|cm|mm|um|in|ft (default: m)\n\
            --strict/--no-strict  Enforce watertight manifold geometry (default: --strict)\n\
            --critique            Run deterministic craftsmanship lint & assembly contact checks\n\
+           --plane PLANE         section: x|y|z[=OFFSET] (no offset = mid-plane) or NX,NY,NZ@OFFSET\n\
+           --cutaway PNG         section: also render the parts clipped at the plane, caps coloured\n\
+           --part NAME           section/labels: show one named part (default: last part)\n\
            --json                Emit machine-readable JSON observation to stdout\n\
          \n\
          FRAMED VIEW (any of these switches --render / `forma render` to one orthographic camera):\n\
@@ -70,6 +80,8 @@ fn print_help() {
            forma render --pass zebra --stripes 16 --view iso --out zebra.png part.forma\n\
            forma render --pass depth --stripes 8 --view top --target 1.4,0.5,0 --frame-width 0.8 --out hole_depth.png part.forma\n\
            forma spec --topic deform     # also: curves, uv, remesh, scene\n\
+           forma section --scene --plane y=0 --out cut.png --cutaway cut3d.png case.forma\n\
+           forma labels --view iso --out labels.png part.forma   # tags + selector legend on stdout\n\
          \n\
          EXIT CODES:\n\
            0  Success\n\
@@ -289,6 +301,16 @@ fn main() {
             return;
         }
         "eval" | "lint" | "render" | "draw" => {}
+        #[cfg(feature = "views")]
+        "section" | "labels" => views::run(&args),
+        #[cfg(not(feature = "views"))]
+        "section" | "labels" => {
+            eprintln!(
+                "ERR: `forma {}` needs the `views` feature: cargo build --release -p forma-cli --features views",
+                args[0]
+            );
+            process::exit(2);
+        }
         other => {
             eprintln!("ERR: unknown subcommand '{other}'. Run `forma --help`.");
             process::exit(2);

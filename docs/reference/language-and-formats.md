@@ -52,8 +52,9 @@ Authoritative specification for Forma's two modeling dialects, semantic selector
 
 | Selector kind | Built-in selectors |
 | --- | --- |
-| Edge selectors (`bevel`) | `vertical`, `horizontal`, `top_rim`, `bottom_rim`, `outer_rim`, `sharp`, `sharp:<deg>`, `boundary`, `all` |
-| Face selectors (`extrude`, `inset`, `mat`) | `top`, `bottom`, `front`, `back`, `left`, `right`, `sides`, `all` |
+| Edge selectors (`bevel`) | `vertical`, `horizontal`, `top_rim`, `bottom_rim`, `outer_rim`, `sharp`, `sharp:<deg>`, `boundary`, `all`, edge-midpoint thresholds `x>v` `x<v` `y>v` `y<v` `z>v` `z<v` |
+| Face selectors (`extrude`, `inset`, `mat`) | `top`, `bottom`, `front`, `back`, `left`, `right`, `sides`, `all`, `max_x` `min_x` `max_y` `min_y` `max_z` `min_z`, `tag:NAME`, face-centroid thresholds `x>v` `x<v` `y>v` `y<v` `z>v` `z<v` |
+| Combining | Join terms with `&` to intersect them: `top&z<0.15`, `sides&x>1.2&x<1.6`, `top_rim&y<-0.9`. `forma labels` prints such a selector for every visible face and edge. |
 
 ## Progressive `spec_topic` domains
 

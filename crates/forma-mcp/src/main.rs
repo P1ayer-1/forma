@@ -15,6 +15,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+#[cfg(feature = "views")]
+mod views;
+
 struct ToolCallResult {
     is_error: bool,
     text: String,
@@ -255,6 +258,12 @@ fn export_single_path(
 
     if ext == "png" && forma_core::render::is_frame_spec(view) {
         return export_framed_png(scene, &path, p, part, is_scene, size, view);
+    }
+    #[cfg(feature = "views")]
+    if ext == "png" {
+        if let Some(res) = views::diagnostic_png(scene, &path, p, part, is_scene, size, view) {
+            return res;
+        }
     }
     if is_scene {
         if ext == "png" {
