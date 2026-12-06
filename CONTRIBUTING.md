@@ -20,6 +20,7 @@ Optional crates (excluded from `default-members`): `cargo build --release -p for
 - `crates/forma-lang` — `Forma-Pipe` DSL, parser, evaluator, GBNF grammar
 - `crates/forma-cli` / `forma-mcp` / `forma-wasm` — CLI, stdio MCP server, and `forma-3d` WASM package
 - `crates/forma-server` — opt-in headless HTTP worker
+- `crates/forma-views` — opt-in agent feedback views (`forma-views diff`: before/after geometry diff images)
 - `contribute/` — blueprints and notes for upcoming features and addons
 
 ## Four Rules to Keep in Mind

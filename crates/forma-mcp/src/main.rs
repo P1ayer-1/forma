@@ -199,6 +199,42 @@ fn collect_export_paths(args: &Value) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Framed view (`view: "frame dir=.. target=.. width=.. px=WxH"`): render one orthographic
+/// camera and echo the resolved camera (incl. px/unit scale) in the result text.
+fn export_framed_png(
+    scene: &mut Scene,
+    path: &Path,
+    p: &str,
+    part: Option<&str>,
+    is_scene: bool,
+    size: usize,
+    view: &str,
+) -> Result<(String, Option<Vec<u8>>), String> {
+    let t0 = Instant::now();
+    let frame = forma_core::render::Frame::parse(view).map_err(|e| format!("ERR: {e}"))?;
+    let mesh = if is_scene {
+        scene.merged_scene_mesh()
+    } else {
+        scene.merged_mesh(part)
+    }
+    .map_err(|e| format!("ERR: {e}"))?;
+    let cam = forma_core::render::resolve_frame(&frame, &[&mesh], size.clamp(128, 2048))
+        .map_err(|e| format!("ERR: {e}"))?;
+    let bytes = forma_core::render::render_framed_png_bytes(&mesh, &cam)
+        .map_err(|e| format!("ERR: {e}"))?;
+    std::fs::write(path, &bytes).map_err(|e| format!("ERR: {e}"))?;
+    scene.mark_rendered();
+    let msg = format!(
+        "OK rendered {}x{} {}framed preview '{p}' [{:.2}ms]\nframe: {}",
+        cam.width,
+        cam.height,
+        if is_scene { "scene " } else { "" },
+        t0.elapsed().as_secs_f64() * 1000.0,
+        cam.describe()
+    );
+    Ok((msg, Some(bytes)))
+}
+
 fn export_single_path(
     scene: &mut Scene,
     p: &str,
@@ -217,6 +253,9 @@ fn export_single_path(
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
 
+    if ext == "png" && forma_core::render::is_frame_spec(view) {
+        return export_framed_png(scene, &path, p, part, is_scene, size, view);
+    }
     if is_scene {
         if ext == "png" {
             let t0 = Instant::now();
@@ -753,6 +792,52 @@ mod tests {
                 "inline base64 must start with PNG magic"
             );
         }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn framed_view_export_uses_view_string_and_echoes_camera() {
+        // No schema change: a `view` starting with "frame" selects the framed camera.
+        let mut scene = Scene::new();
+        let ev = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({ "code": "plate = box(4, 2, 0.4) | cut(cyl(0.25, 1), at=(1.4, 0.5, 0))" }),
+        );
+        assert!(!ev.is_error, "{}", ev.text);
+        let tmp_dir = std::env::temp_dir().join(format!("forma-mcp-frame-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        for is_scene in [false, true] {
+            let p = tmp_dir.join(format!("hole_{is_scene}.png"));
+            let res = handle_tool_call(
+                &mut scene,
+                "export",
+                &json!({
+                    "path": p.to_str().unwrap(),
+                    "scene": is_scene,
+                    "view": "frame dir=top target=1.4,0.5,0 width=0.8 px=320x240"
+                }),
+            );
+            assert!(!res.is_error, "{}", res.text);
+            assert!(res.text.contains("OK rendered 320x240"), "{}", res.text);
+            assert!(
+                res.text.contains("frame: dir=[0.0000,0.0000,-1.0000]"),
+                "{}",
+                res.text
+            );
+            assert!(res.text.contains("scale=400.00px/unit"), "{}", res.text);
+            assert_eq!(res.png_blocks.len(), 1);
+            let png = &res.png_blocks[0];
+            assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 320);
+            assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 240);
+            assert_eq!(&std::fs::read(&p).unwrap(), png);
+        }
+        let bad = handle_tool_call(
+            &mut scene,
+            "export",
+            &json!({ "path": tmp_dir.join("bad.png").to_str().unwrap(), "view": "frame width=0" }),
+        );
+        assert!(bad.is_error, "{}", bad.text);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
