@@ -13,12 +13,15 @@ fn run_forma(args: &[&str], stdin_data: &str) -> (i32, String, String) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn forma binary");
-    child
+    // A usage error exits before reading stdin; the write may then fail with EPIPE.
+    if let Err(e) = child
         .stdin
         .as_mut()
         .expect("stdin piped")
         .write_all(stdin_data.as_bytes())
-        .expect("write stdin");
+    {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "write stdin: {e}");
+    }
     let out = child.wait_with_output().expect("wait for forma");
     (
         out.status.code().unwrap_or(-1),
@@ -175,12 +178,54 @@ mod with_views {
             "bevel of {edge_sel} should add one bevel face:\n{out}\n{err}"
         );
     }
+
+    #[test]
+    fn diff_subcommand_comes_from_forma_views() {
+        let before = tmp("before.forma");
+        let after = tmp("after.forma");
+        let out = tmp("diff.png");
+        std::fs::write(&before, CASE).expect("write before");
+        std::fs::write(
+            &after,
+            "case = box(4, 3, 1.2, z0=0)
+",
+        )
+        .expect("write after");
+        let (code, stdout, stderr) = run_forma(
+            &[
+                "diff",
+                before.to_str().expect("utf-8"),
+                after.to_str().expect("utf-8"),
+                "--scene",
+                "--view",
+                "top",
+                "--sheet",
+                "--pass",
+                "normal",
+                "--out",
+                out.to_str().expect("utf-8"),
+            ],
+            "",
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stdout.starts_with("diff: changed "), "{stdout}");
+        assert!(stdout.contains("frame: dir="), "{stdout}");
+        assert!(std::fs::read(&out)
+            .expect("png")
+            .starts_with(&[0x89, b'P', b'N', b'G']));
+        let (code, stdout, _) = run_forma(&["diff", "--help"], "");
+        assert_eq!(code, 0);
+        assert!(stdout.contains("forma diff <before.forma>"), "{stdout}");
+        for p in [before, after, out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 #[cfg(not(feature = "views"))]
 #[test]
 fn views_subcommands_explain_the_missing_feature() {
-    for cmd in ["section", "labels"] {
+    for cmd in ["section", "labels", "diff"] {
         let (code, _, stderr) = run_forma(
             &[cmd, "-"],
             "a = box(1, 1, 1)

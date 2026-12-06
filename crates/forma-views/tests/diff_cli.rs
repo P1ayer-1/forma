@@ -153,3 +153,49 @@ fn diff_cli_errors() {
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("bad.forma"), "{stderr}");
 }
+
+#[test]
+fn diff_cli_sheet_panels_can_use_a_render_pass() {
+    let d = TmpDir::new("pass");
+    let before = d.write("before.forma", "plate = box(4, 2, 0.4)\n");
+    let after = d.write(
+        "after.forma",
+        "plate = box(4, 2, 0.4) | cut(cyl(0.3, 0.6, at=(1.0, 0.5, 0)))\n",
+    );
+    let studio = d.path("studio.png");
+    let depth = d.path("depth.png");
+    let common = [
+        "diff", &before, &after, "--view", "top", "--size", "200x120", "--sheet",
+    ];
+    let (code, _, stderr) = run(&[&common[..], &["--out", &studio]].concat());
+    assert_eq!(code, 0, "{stderr}");
+    let (code, stdout, stderr) = run(&[
+        &common[..],
+        &["--pass", "depth", "--stripes", "4", "--out", &depth],
+    ]
+    .concat());
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.starts_with("diff: changed "), "{stdout}");
+    assert!(
+        stdout.contains("panels: before/after drawn with pass=depth"),
+        "{stdout}"
+    );
+    assert_eq!(png_size(Path::new(&depth)), (3 * 200 + 8, 120));
+    assert_ne!(
+        std::fs::read(&studio).expect("studio sheet"),
+        std::fs::read(&depth).expect("depth sheet"),
+        "depth panels must differ from studio panels"
+    );
+    // --pass without --sheet, and --stripes without --pass, are usage errors.
+    let out = d.path("x.png");
+    for extra in [
+        vec!["--pass", "depth"],
+        vec!["--sheet", "--stripes", "3"],
+        vec!["--sheet", "--pass", "bogus"],
+    ] {
+        let args = [&["diff", &before, &after, "--out", &out][..], &extra[..]].concat();
+        let (code, _, stderr) = run(&args);
+        assert_eq!(code, 2, "{extra:?}: {stderr}");
+        assert!(stderr.starts_with("ERR: "), "{extra:?}: {stderr}");
+    }
+}

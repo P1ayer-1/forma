@@ -16,12 +16,15 @@ fn run_forma(args: &[&str], stdin_data: &str) -> (i32, String, String) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn forma binary");
-    child
+    // A usage error exits before reading stdin; the write may then fail with EPIPE.
+    if let Err(e) = child
         .stdin
         .as_mut()
         .expect("stdin piped")
         .write_all(stdin_data.as_bytes())
-        .expect("write stdin to forma");
+    {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "write stdin: {e}");
+    }
     let out = child.wait_with_output().expect("wait for forma process");
     (
         out.status.code().unwrap_or(-1),
@@ -140,5 +143,78 @@ fn invalid_pass_flags_exit_with_usage_code() {
         assert!(stderr.starts_with("ERR:"), "{args:?}: stderr={stderr}");
     }
     assert!(!png.exists(), "no image is written for invalid usage");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn passes_render_through_the_framed_camera() {
+    let dir = temp_dir("framed");
+    let studio = dir.join("studio.png");
+    let depth = dir.join("depth.png");
+    let frame = [
+        "--view",
+        "top",
+        "--target",
+        "0,0,0",
+        "--frame-width",
+        "1.2",
+        "--size",
+        "200x100",
+    ];
+    let s = studio.to_str().expect("utf-8 path");
+    let d = depth.to_str().expect("utf-8 path");
+    let (c1, out1, err1) = run_forma(&[&["render"][..], &frame[..], &["--out", s]].concat(), PART);
+    assert_eq!(c1, 0, "{err1}");
+    assert!(
+        out1.contains("frame: dir=[0.0000,0.0000,-1.0000]"),
+        "{out1}"
+    );
+    let (c2, out2, err2) = run_forma(
+        &[
+            &["render"][..],
+            &frame[..],
+            &["--pass", "depth", "--stripes", "3", "--out", d],
+        ]
+        .concat(),
+        PART,
+    );
+    assert_eq!(c2, 0, "{err2}");
+    assert!(
+        out2.contains("frame: dir=[0.0000,0.0000,-1.0000]"),
+        "camera line still printed: {out2}"
+    );
+    assert!(out2.contains("pass=depth 200x100"), "{out2}");
+    assert!(out2.contains("FRAME dir=(+0.00,+0.00,-1.00)"), "{out2}");
+    for p in [&studio, &depth] {
+        let bytes = std::fs::read(p).expect("png");
+        assert_eq!(&bytes[..8], &PNG_MAGIC);
+        assert_eq!(
+            u32::from_be_bytes(bytes[16..20].try_into().expect("w")),
+            200
+        );
+        assert_eq!(
+            u32::from_be_bytes(bytes[20..24].try_into().expect("h")),
+            100
+        );
+    }
+    assert_ne!(
+        std::fs::read(&studio).expect("studio"),
+        std::fs::read(&depth).expect("depth")
+    );
+    // A frame string works the same way.
+    let (c3, out3, err3) = run_forma(
+        &[
+            "render",
+            "--view",
+            "frame dir=top width=1.2 px=200x100",
+            "--pass",
+            "normal",
+            "--out",
+            d,
+        ],
+        PART,
+    );
+    assert_eq!(c3, 0, "{err3}");
+    assert!(out3.contains("pass=normal 200x100"), "{out3}");
     let _ = std::fs::remove_dir_all(&dir);
 }

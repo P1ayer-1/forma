@@ -13,11 +13,13 @@ path = "src/main.rs"
 forma-core = { path = "../forma-core" }
 forma-lang = { path = "../forma-lang" }
 serde_json = "1.0"
+forma-views = { path = "../forma-views", optional = true }
 
 [features]
-# `forma section` / `forma labels` diagnostic views (section cuts, cutaways, labelled faces).
-# Off by default: it adds ~0.28 MB to the binary and core stays within its size budget.
-views = []
+# Opt-in agent feedback views: `forma section` / `forma labels` (section cuts, cutaways,
+# labelled faces) and `forma diff` (before/after diff, from the forma-views crate).
+# Off by default so the default binary stays within its size budget.
+views = ["dep:forma-views"]
 
 [lints]
 workspace = true

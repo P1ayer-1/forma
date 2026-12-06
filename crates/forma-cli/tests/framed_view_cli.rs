@@ -10,12 +10,15 @@ fn run_forma(args: &[&str], stdin_data: &str) -> (i32, String, String) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn forma binary");
-    child
+    // A usage error exits before reading stdin; the write may then fail with EPIPE.
+    if let Err(e) = child
         .stdin
         .as_mut()
         .expect("stdin piped")
         .write_all(stdin_data.as_bytes())
-        .expect("write stdin to forma");
+    {
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "write stdin: {e}");
+    }
     let out = child.wait_with_output().expect("wait for forma process");
     (
         out.status.code().unwrap_or(-1),

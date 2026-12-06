@@ -7,6 +7,7 @@
 //!   forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]
 //!   forma section --plane z=0.25 [--scene|--part NAME] [--out cut.png] [--cutaway cut3d.png] [file|-]   (feature `views`)
 //!   forma labels [--scene|--part NAME] [--view iso] [--out labels.png] [file|-]                        (feature `views`)
+//!   forma diff <before.forma> <after.forma> --out diff.png [--sheet [--pass PASS]] [framing flags]   (feature `views`)
 //!   forma inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>
 //!   forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]
 //!   forma version | --version | -V
@@ -39,6 +40,7 @@ fn print_help() {
            forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]\n\
            forma section --plane PLANE [--scene|--part NAME] [--size 768] [--out cut.png] [--cutaway cut3d.png] [--view auto] [--json] [file|-]  (build with --features views)\n\
            forma labels [--scene|--part NAME] [--view VIEW] [--size 768] [--max-faces 40] [--max-edges 16] [--no-edges] [--out labels.png] [--json] [file|-]  (build with --features views)\n\
+           forma diff <before.forma> <after.forma> --out diff.png [--sheet [--pass PASS]] [--json] [--scene] [--view VIEW] [--dir ..] [--target ..] [--frame-width W] [--size N|WxH] [--tol T]  (build with --features views; see `forma diff --help`)\n\
            forma inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>\n\
            forma spec [--dialect pipe|compact] [--topic deform|curves|uv|remesh|scene] [--gbnf]\n\
            forma version | --version | -V\n\
@@ -303,8 +305,13 @@ fn main() {
         "eval" | "lint" | "render" | "draw" => {}
         #[cfg(feature = "views")]
         "section" | "labels" => views::run(&args),
+        #[cfg(feature = "views")]
+        "diff" => {
+            forma_views::cli::run_diff("forma", &args);
+            return;
+        }
         #[cfg(not(feature = "views"))]
-        "section" | "labels" => {
+        "section" | "labels" | "diff" => {
             eprintln!(
                 "ERR: `forma {}` needs the `views` feature: cargo build --release -p forma-cli --features views",
                 args[0]

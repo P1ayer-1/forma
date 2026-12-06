@@ -91,9 +91,9 @@ frame: dir=[0.0000,0.0000,-1.0000] up=[0.0000,1.0000,0.0000] target=[1.4000,0.50
 
 Screen right is `dir x up`, so views are right-handed (`front` shows +X to the right and +Z up). Unset values are derived from the model: `target` is the centre of its projected bounds and `width` fits the whole model around `target`. Pixel sides are clamped to `16..=2048`. Framed views have no corner label and use the same studio shading as the named views by default; `--pass depth|normal|zebra` renders that pass through the same camera (pixels line up with the studio framed view; the depth pass is normalised to the depth range of the whole framed model, and its legend reports it as `FRAME near=.. far=..`). The MCP `view` string does not take a pass. The `WxH` size and the `--dir`/`--target`/`--frame-width`/`--up` flags are native-only; the `frame ...` view string goes through the shared `forma-core` renderer.
 
-### Diff view (opt-in `forma-views` crate)
+### Diff view (opt-in `forma-views` crate, or `forma diff` with the `views` feature)
 
-`forma-views` is an opt-in workspace crate (excluded from `default-members`, so it adds nothing to `forma` / `forma-mcp`). Build it with `cargo build --release -p forma-views`.
+`forma-views` is an opt-in workspace crate (excluded from `default-members`, so it adds nothing to `forma` / `forma-mcp`). Build it with `cargo build --release -p forma-views`. The same command is built into `forma` as `forma diff` when forma-cli is built with its `views` feature (`--features forma-cli/views`, which also enables `section` and `labels`); flags and output are identical.
 
 ```bash
 forma-views diff v1.forma v2.forma --scene --view top --out diff.png
@@ -107,7 +107,7 @@ diff: changed 1.84% of image (added 0.00%, removed 1.84%; 4822 px, 8.1% of silho
 frame: dir=[-0.6192,0.6192,-0.4830] up=[-0.3415,0.3415,0.8756] target=[0.0000,0.0000,0.0000] width=4.9333 height=4.9333 px=512x512 scale=103.78px/unit
 ```
 
-`bbox` is the model-space box of the changed visible surface points (pixel centres, so accurate to about one pixel's footprint). A moved part shows as a red and a green region. Depth changes are caught even when the silhouette does not change (for example a new blind pocket seen from above). `--tol T` sets the depth tolerance in model units (default: one pixel's footprint); isolated single changed pixels are dropped. Changes hidden behind other geometry from the chosen camera are not seen, so diff from a second direction when it matters. `--json` prints the counts, fractions and boxes (`bbox`, `added_bbox`, `removed_bbox`). Exit code `0` whether or not anything changed, `1` for script or I/O errors, `2` for usage errors.
+`bbox` is the model-space box of the changed visible surface points (pixel centres, so accurate to about one pixel's footprint). A moved part shows as a red and a green region. Depth changes are caught even when the silhouette does not change (for example a new blind pocket seen from above). `--tol T` sets the depth tolerance in model units (default: one pixel's footprint); isolated single changed pixels are dropped. Changes hidden behind other geometry from the chosen camera are not seen, so diff from a second direction when it matters. `--json` prints the counts, fractions and boxes (`bbox`, `added_bbox`, `removed_bbox`). With `--sheet`, `--pass depth|normal|zebra` (and `--stripes N`) draws the *before* and *after* panels with that [agent-feedback pass](#agent-feedback-passes-native-only) through the shared camera, so both depth panels use one depth range and their greys compare directly; the diff panel and the summary are unchanged. `--pass` without `--sheet` is a usage error. Exit code `0` whether or not anything changed, `1` for script or I/O errors, `2` for usage errors.
 
 ### `draw`
 

@@ -8,6 +8,8 @@
 //! fraction and the model-space bounding box of the change, so "a part silently vanished
 //! or moved" is caught without looking at the picture.
 
+pub mod cli;
+
 use forma_core::math::Vec3;
 use forma_core::render::{
     render_framed_depth, render_framed_rgb, resolve_frame, Frame, FrameCamera,

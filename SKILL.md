@@ -43,6 +43,7 @@ forma lint --json script.forma                   # Deterministic Layer A lint + 
 # (Omitting --scene exports ONLY the last-modified part.)
 # --out: .glb, .blend, .obj, .3mf, .stl, or .step
 # --render: --view quad|front|back|right|left|top|iso; --pass depth|normal|zebra [--stripes N] (native CLI)
+# framed crop: --dir X,Y,Z|preset --target X,Y,Z --frame-width W --size WxH (or view "frame ...", also MCP); combines with --pass
 forma eval --strict --critique --scene \
   --out scene.glb \
   --render preview.png \
