@@ -22,6 +22,8 @@ In the v0.4.5 release, `tools/list` omits `eval.part` and advertises `eval.view`
 | `tx` | `{ action: "checkpoint" \| "rollback" \| "undo" \| "reset", tag?: string }` | `tag` defaults to `"default"`. Mutates or restores O(1) `Arc<PolyMesh>` scene snapshots (including scalar variables and `Scene.unit`). |
 | `export` | `{ path?: string, paths?: string[], part?: string, scene?: boolean, size?: integer, view?: "quad" \| "front" \| "back" \| "right" \| "left" \| "top" \| "iso" }` | Writes `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.blend` (via local Blender bridge), or `.png` (`size` defaults to `512`). Provide `path` and/or a non-empty `paths` array; omitting both returns `ERR: missing 'path' or non-empty 'paths'`. Named `view` selects the PNG camera. When `scene: true`, exports or renders all named parts together. |
 
+Native `forma-mcp` built with the `views` feature (`--features forma-mcp/views`) also lets `export` accept diagnostic `view` strings for `.png` paths (not advertised in the tool schema, so they add no schema tokens): `"section:z=0.25"` (section-cut image; the cut report is returned as text), `"cutaway:y=0"` or `"cutaway:y=0:front"` (parts clipped at the plane with coloured caps), and `"labels"` or `"labels:iso_back"` (numbered faces/edges; the selector legend is returned as text). They match `forma section` / `forma labels` in the [CLI reference](cli.md).
+
 ## JavaScript / TypeScript / Edge WASM API (`forma-3d`)
 
 Zero runtime dependencies and zero top-level `node:*` imports.
